@@ -351,13 +351,20 @@ func (d *Dialog) focusNameAfterPaint() {
 	d.stopTimer(&d.showTimer)
 	d.showTimer = time.AfterFunc(250*time.Millisecond, func() {
 		fyne.Do(func() {
+			// The lock guards the state this callback re-checks, and nothing
+			// else: a focus call reaching into the widget tree can marshal
+			// back onto the GUI thread, and a teardown on that thread waiting
+			// for this lock would then deadlock against us.
 			d.focusMu.Lock()
-			defer d.focusMu.Unlock()
-			if d.destroyed.Load() || d.window == nil || d.window.Canvas() == nil {
+			ready := !d.destroyed.Load() && d.window != nil && d.window.Canvas() != nil
+			d.focusMu.Unlock()
+			if !ready {
 				return
 			}
 			d.window.Canvas().Focus(d.bottom.name)
+			d.focusMu.Lock()
 			d.pendingFocus = nil
+			d.focusMu.Unlock()
 		})
 	})
 }
@@ -389,9 +396,13 @@ func (d *Dialog) focusDelayed(obj fyne.Focusable) {
 	d.stopTimer(&d.focusTimer)
 	d.focusTimer = time.AfterFunc(40*time.Millisecond, func() {
 		fyne.Do(func() {
+			// State under the lock, the focus call outside it: see the note in
+			// focusNameAfterPaint.
 			d.focusMu.Lock()
-			defer d.focusMu.Unlock()
-			if d.destroyed.Load() || d.window == nil || d.window.Canvas() == nil || d.pendingFocus != obj {
+			ready := !d.destroyed.Load() && d.window != nil && d.window.Canvas() != nil &&
+				d.pendingFocus == obj
+			d.focusMu.Unlock()
+			if !ready {
 				return
 			}
 			d.window.Canvas().Focus(obj)
@@ -410,9 +421,13 @@ func (d *Dialog) stopTimer(timer **time.Timer) {
 // Close dismisses an overlay presentation or closes the window hosting the
 // dialog, whichever is active.
 func (d *Dialog) Close() {
+	// Timers stop under the focus lock, like Dismiss and Destroy, so a
+	// deferred focus callback cannot be handed a timer that is being torn down.
+	d.focusMu.Lock()
 	d.stopTimer(&d.focusTimer)
 	d.stopTimer(&d.showTimer)
 	d.stopTimer(&d.msgTimer)
+	d.focusMu.Unlock()
 	if d.overlayShown {
 		d.Dismiss()
 		return
@@ -428,10 +443,10 @@ func (d *Dialog) Destroy() {
 	d.focusMu.Lock()
 	d.destroyed.Store(true)
 	d.pendingFocus = nil
-	d.focusMu.Unlock()
 	d.stopTimer(&d.focusTimer)
 	d.stopTimer(&d.showTimer)
 	d.stopTimer(&d.msgTimer)
+	d.focusMu.Unlock()
 }
 
 // Accept accepts the current selection (same as pressing the Open button).

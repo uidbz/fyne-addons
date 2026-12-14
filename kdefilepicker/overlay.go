@@ -54,13 +54,23 @@ func (d *Dialog) Dismiss() {
 	if !d.overlayShown || d.overlay == nil {
 		return
 	}
-	// Same mutex as the deferred-focus timers: overlay removal and a
-	// pending Canvas().Focus must not run concurrently, and clearing
-	// pendingFocus here makes any in-flight focus callback a no-op.
+	// The same mutex the deferred-focus timers use: clearing pendingFocus and
+	// stopping the timers here makes any in-flight focus callback a no-op.
+	//
+	// The canvas work deliberately happens after the lock is released. A timer
+	// callback takes this mutex, and a callback that is mid-way through GUI
+	// work can be waiting for the GUI thread — which is the goroutine calling
+	// Dismiss. Holding the lock across overlay removal therefore deadlocks the
+	// dialog against its own teardown. Under fyne's production driver the two
+	// could not overlap anyway (both run on the GUI goroutine); what the lock
+	// is for is the state a callback re-checks.
 	d.focusMu.Lock()
-	defer d.focusMu.Unlock()
 	d.overlayShown = false
 	d.pendingFocus = nil
+	d.stopTimer(&d.focusTimer)
+	d.stopTimer(&d.showTimer)
+	d.focusMu.Unlock()
+
 	if d.window != nil {
 		if c := d.window.Canvas(); c != nil {
 			c.Overlays().Remove(d.overlay)
