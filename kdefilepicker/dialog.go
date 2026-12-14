@@ -87,13 +87,22 @@ type Dialog struct {
 	pendingFocusTries int
 	noDelayedFocus    bool // set by tests to keep timers out of the test window
 
-	// focusMu serializes the deferred-focus timer path with the teardown
-	// paths (Dismiss/Close/Destroy). Both touch the canvas OverlayStack,
-	// which is not thread-safe, and a timer callback can fire exactly while
-	// a Cancel removes the overlay. Hold it only across small canvas
-	// operations; code under focusMu must not call back into Dismiss,
-	// Close or Destroy.
+	// focusMu guards the state the deferred-focus retries re-check
+	// (destroyed, pendingFocus, noDelayedFocus, the timers) and is taken by the
+	// teardown paths (Dismiss/Close/Destroy) so a retry cannot be handed a
+	// dialog that is going away. It is deliberately never held across a canvas
+	// call: a retry that locks and then does widget work can hand that work
+	// back to the GUI thread, and teardown on the GUI thread waiting for this
+	// lock deadlocks the dialog against itself.
 	focusMu sync.Mutex
+
+	// focusWorkMu serializes the two retries' canvas work with each other.
+	// Under fyne's production driver they are already serialized (all queued
+	// work runs on the GUI goroutine); the lock matters where that guarantee
+	// is absent - a test driver that runs queued work on the timer's own
+	// goroutine - because both retries walk and focus the same tree. Nothing
+	// else takes it, so it can never be held against a teardown.
+	focusWorkMu sync.Mutex
 
 	focusTimer *time.Timer
 	showTimer  *time.Timer
@@ -351,22 +360,26 @@ func (d *Dialog) focusNameAfterPaint() {
 	d.stopTimer(&d.showTimer)
 	d.showTimer = time.AfterFunc(250*time.Millisecond, func() {
 		fyne.Do(func() {
-			// The lock guards the state this callback re-checks, and nothing
-			// else: a focus call reaching into the widget tree can marshal
-			// back onto the GUI thread, and a teardown on that thread waiting
-			// for this lock would then deadlock against us.
+			// State under focusMu, the focus call outside it and under
+			// focusWorkMu: see the notes on the two locks.
 			d.focusMu.Lock()
-			ready := !d.destroyed.Load() && d.window != nil && d.window.Canvas() != nil
+			var c fyne.Canvas
+			if !d.destroyed.Load() && d.window != nil {
+				c = d.window.Canvas()
+			}
 			d.focusMu.Unlock()
-			if !ready {
+			if c == nil {
 				return
 			}
-			d.window.Canvas().Focus(d.bottom.name)
+			d.focusWorkMu.Lock()
+			c.Focus(d.bottom.name)
+			d.focusWorkMu.Unlock()
 			d.focusMu.Lock()
 			d.pendingFocus = nil
 			d.focusMu.Unlock()
 		})
 	})
+	d.focusMu.Unlock()
 }
 
 // FocusName focuses the name entry.
@@ -396,16 +409,20 @@ func (d *Dialog) focusDelayed(obj fyne.Focusable) {
 	d.stopTimer(&d.focusTimer)
 	d.focusTimer = time.AfterFunc(40*time.Millisecond, func() {
 		fyne.Do(func() {
-			// State under the lock, the focus call outside it: see the note in
-			// focusNameAfterPaint.
+			// State under focusMu, the focus call outside it and under
+			// focusWorkMu: see the notes on the two locks.
 			d.focusMu.Lock()
-			ready := !d.destroyed.Load() && d.window != nil && d.window.Canvas() != nil &&
-				d.pendingFocus == obj
+			var c fyne.Canvas
+			if !d.destroyed.Load() && d.window != nil && d.pendingFocus == obj {
+				c = d.window.Canvas()
+			}
 			d.focusMu.Unlock()
-			if !ready {
+			if c == nil {
 				return
 			}
-			d.window.Canvas().Focus(obj)
+			d.focusWorkMu.Lock()
+			c.Focus(obj)
+			d.focusWorkMu.Unlock()
 		})
 	})
 	d.focusMu.Unlock()

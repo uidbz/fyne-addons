@@ -5,11 +5,76 @@ package kdefilepicker
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 )
+
+// TestDelayedFocusArmingReleasesTheFocusLock pins the lock discipline of the
+// deferred focus retries, with the retries left on as they are in production.
+// They take focusMu to re-check their state, so every path that takes it has to
+// give it back: an arm path that locked without unlocking left the mutex owned
+// by a goroutine that had already finished, and everything after it that takes
+// the same lock - Accept, Dismiss, Close - hung until the test binary's
+// timeout. The other overlay tests set noDelayedFocus, which is why they never
+// saw it.
+//
+// The retries do their canvas work on their own goroutine here, because fyne's
+// software test driver runs queued work on the caller rather than one GUI
+// goroutine; that is what production cannot do, so the test keeps its own hands
+// off the canvas while they are in flight. Dismissal and accept behaviour with
+// the retries off is TestOverlayShowAndAutoDismiss.
+func TestDelayedFocusArmingReleasesTheFocusLock(t *testing.T) {
+	test.NewApp()
+	dir := makeTestDir(t)
+	host := test.NewWindow(widget.NewLabel("host window"))
+	defer host.Close()
+	host.Resize(fyne.NewSize(1200, 800))
+
+	d := NewOpenDialog(dir) // delayed focus on: the production default
+	d.ShowOverlay(host)
+	if !d.ShowingOverlay() {
+		t.Fatal("dialog not reported as shown")
+	}
+
+	// Probe before the retries fire: an arm path that leaked the lock shows up
+	// here as a hang on a lock nobody holds, which is a failure rather than a
+	// package timeout.
+	if !focusLockFree(t, d, "after arming the retries") {
+		return
+	}
+	time.Sleep(500 * time.Millisecond) // let the 40ms and 250ms retries run
+	if !focusLockFree(t, d, "after the retries ran") {
+		return
+	}
+	d.Dismiss()
+	if d.ShowingOverlay() {
+		t.Error("dismiss did not clear the overlay state")
+	}
+}
+
+// focusLockFree reports whether the dialog's focus lock can be taken. It is a
+// separate goroutine because a lock left held by a finished goroutine blocks
+// forever, and a test that blocks forever reports as a timeout instead of a
+// failure.
+func focusLockFree(t *testing.T, d *Dialog, when string) bool {
+	t.Helper()
+	locked := make(chan struct{})
+	go func() {
+		d.focusMu.Lock()
+		defer d.focusMu.Unlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		return true
+	case <-time.After(3 * time.Second):
+		t.Fatalf("focus lock still held %s: a deferred focus path did not release it", when)
+		return false
+	}
+}
 
 func TestOverlayShowAndAutoDismiss(t *testing.T) {
 	test.NewApp()
