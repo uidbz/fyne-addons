@@ -288,6 +288,23 @@ func (d *Dialog) SetOnAccept(fn func(string)) { d.onAccept = fn }
 // SetOnCancel registers the callback invoked when the dialog is cancelled.
 func (d *Dialog) SetOnCancel(fn func()) { d.onCancel = fn }
 
+// SetDelayedFocus turns the post-paint focus retries on or off; they are on by
+// default. They exist because fyne only caches renderers during a paint, so
+// focusing a freshly shown widget can walk a cache that does not know it yet;
+// the retries wait for a paint and focus again.
+//
+// An embedding test that drives the UI itself has no paint cycle to wait for,
+// and under fyne's software test driver the retries' queued work runs on the
+// timer's own goroutine instead of the single GUI goroutine — so it walks the
+// same widget tree the test is driving. Hosts that present the dialog that way
+// turn the retries off; nothing then focuses the name entry until the user
+// clicks it or the host calls FocusName.
+func (d *Dialog) SetDelayedFocus(enabled bool) {
+	d.focusMu.Lock()
+	defer d.focusMu.Unlock()
+	d.noDelayedFocus = !enabled
+}
+
 // SetOpenLabel overrides the label of the accept button ("Open"/"Save").
 func (d *Dialog) SetOpenLabel(label string) {
 	if strings.TrimSpace(label) == "" {
@@ -326,7 +343,9 @@ func (d *Dialog) ShowInWindow(w fyne.Window) {
 // The first layout happens before the canvas' focus manager has traversed
 // the new content tree; retry once the content is on screen.
 func (d *Dialog) focusNameAfterPaint() {
+	d.focusMu.Lock()
 	if d.noDelayedFocus || d.destroyed.Load() {
+		d.focusMu.Unlock()
 		return
 	}
 	d.stopTimer(&d.showTimer)
